@@ -4,7 +4,7 @@ Versions are dates: `YYYY.MM.DD`.
 
 ## 2026.12.15.1
 
-Battery version for the Seeed XIAO ESP32C3. Not yet run on hardware.
+Battery version for the Seeed XIAO ESP32C3. Runs on a real board over USB; see the README for what is still untested.
 
 - Deep-sleeps 10 seconds after the last input. Any press or turn wakes it, and that input counts.
 - Reconnects faster on wake by reusing the access point, channel and IP address.
