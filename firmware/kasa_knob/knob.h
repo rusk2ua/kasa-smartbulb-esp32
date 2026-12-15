@@ -7,6 +7,14 @@ class KnobReader {
  public:
   explicit KnobReader(bool halfStep) : half_(halfStep) {}
 
+  // Starting pin levels after power-up or wake. If the turn that woke the chip
+  // has already been counted, pass skipTurn so the rest of it isn't.
+  void begin(bool a, bool b, bool button, bool skipTurn) {
+    ab_ = (a ? 2 : 0) | (b ? 1 : 0);
+    down_ = !button;
+    skip_ = skipTurn && ab_ != 3;
+  }
+
   // a, b: pin levels. Returns -1, 0 or +1 clicks.
   int sampleEncoder(bool a, bool b) {
     // Index is (previous AB << 2) | current AB. Impossible jumps score 0.
@@ -20,6 +28,7 @@ class KnobReader {
     // half-turned wobble cancel out.
     bool atDetent = now == 3 || (half_ && now == 0);
     if (!atDetent) return 0;
+    if (skip_) { skip_ = false; acc_ = 0; return 0; }
     int need = half_ ? 1 : 2;
     int click = acc_ >= need ? 1 : acc_ <= -need ? -1 : 0;
     acc_ = 0;
@@ -38,6 +47,7 @@ class KnobReader {
 
  private:
   bool half_;
+  bool skip_ = false;
   uint8_t ab_ = 3;
   int acc_ = 0;
   bool down_ = false;

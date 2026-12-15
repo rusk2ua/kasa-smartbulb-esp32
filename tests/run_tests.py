@@ -102,6 +102,9 @@ def build(folder):
         if item.name != "secrets.h":
             shutil.copy(item, folder)
     (folder / "secrets.h").write_text(SECRETS)
+    config = (folder / "config.h").read_text()   # shorter waits for the tests
+    assert "AWAKE_SECONDS      10" in config
+    (folder / "config.h").write_text(config.replace("AWAKE_SECONDS      10", "AWAKE_SECONDS 5"))
     exe = folder / "host"
     subprocess.run(["g++", "-std=c++17", "-O1", "-Wall", "-Wno-unused", "-pthread",
                     f"-I{folder}", f"-I{HERE / 'stubs'}",
@@ -135,8 +138,18 @@ def main():
             failures += not ok
             print("PASS" if ok else "FAIL", f"{name}: on={bulb.on} level={bulb.level}")
 
+        def expect(name, ok):
+            nonlocal failures
+            failures += not ok
+            print("PASS" if ok else "FAIL", name)
+
+        def state():
+            do("state")
+            _, asleep, boots = next(x for x in reversed(log) if x.startswith("STATE")).split()
+            return asleep == "1", int(boots)
+
         try:
-            do("wifi 1", "wait 4000")
+            do("wait 4500")
             found = any("Bulb found" in line for line in log)
             failures += not found
             print("PASS" if found else "FAIL", "wrong IP: bulb found again by MAC")
@@ -176,10 +189,48 @@ def main():
             check("input during an outage is not replayed", 1, 85)
             do("turn -1", "wait 400")
             check("works again after the outage", 1, 80)
-            do("wifi 0", "wait 100", "press", "wifi 1", "wait 500")
-            check("press with WiFi down is dropped", 1, 80)
+            do("wifi 0", "wait 100", "press", "wait 5500", "wifi 1", "wait 600")
+            check("old press is dropped when WiFi returns late", 1, 80)
+            expect("stays awake on computer USB", state() == (False, 1))
+
+            # ---- Battery
+            do("usb 0", "wait 5500")
+            expect("sleeps when unplugged and idle", state()[0])
+            do("press", "wait 700")
+            check("tap wakes it and turns the bulb off within 0.7 s", 0, 80)
+            do("wait 5500")
+            expect("goes back to sleep, one wake", state() == (True, 2))
+            do("hold 600", "wait 700")
+            check("long press that wakes it counts once", 1, 80)
+            do("wait 5500", "turn 1", "wait 700")
+            check("one fast click up wakes it and counts once", 1, 85)
+            do("wait 5500", "slowturn -1", "wait 700")
+            check("one slow click down wakes it and counts once", 1, 80)
+            do("wait 5500", "slowturn 3", "wait 700")
+            check("3 slow clicks up from sleep", 1, 95)
+
+            do("wait 5500", "ap 1", "press", "press", "wait 4700")
+            check("access point changed: full rejoin, impatient presses count once", 0, 95)
+            expect("fell back to a full scan", "Quick join failed, scanning" in log)
+
+            do("wait 5500", "wifi 0", "press", "wait 6500")
+            expect("gives up and sleeps when WiFi is out", state()[0])
+            do("wifi 1", "wait 500")
+            check("that press isn't replayed", 0, 95)
+
+            do("press", "wait 2500")
+            check("recovers after the WiFi outage", 1, 95)
+            do("pin 3 0", "wait 6000")
+            before = state()[1]
+            do("wait 3000")
+            expect("knob stuck between clicks: sleeps, rechecks on the timer",
+                   1 <= state()[1] - before <= 4)
+            do("press", "wait 900")
+            check("button still wakes it in that state", 0, 95)
+            do("pin 3 1", "wait 7500", "turn -1", "wait 800", "press", "wait 600")
+            check("knob works again once it settles", 1, 95)
         finally:
-            sketch.kill()
+            sketch.stdin.close()
             sketch.wait()
     print("All passed" if not failures else f"{failures} FAILED")
     return 1 if failures else 0

@@ -3,11 +3,16 @@
 //   Turn             brighter / dimmer
 //   Turn up when off comes on dim and climbs from there
 // Talks straight to the bulb on the LAN. No cloud, account or extra libraries.
-// Board: ESP32-C3, USB powered. Set "USB CDC On Boot: Enabled" to see logs.
+// Board: Seeed XIAO ESP32C3 on a LiPo cell. It deep-sleeps between uses, and
+// any press or turn wakes it. It stays awake while plugged into a computer.
 
 #include <WiFi.h>
 #include <WiFiUdp.h>
+#include <esp_idf_version.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
 #include <esp_timer.h>
+#include <time.h>
 #include "config.h"
 #include "secrets.h"   // copy secrets.example.h to make this
 #include "kasa.h"
@@ -17,6 +22,20 @@ static const uint32_t SEND_GAP_MS = 60;       // at most ~16 commands a second
 static const uint32_t POLL_MS = 5000;         // follow changes made in the app
 static const uint32_t POLL_LOST_MS = 15000;   // slower while the bulb is unreachable
 static const uint32_t TCP_TIMEOUT_MS = 800;
+static const uint32_t AWAKE_MS = AWAKE_SECONDS * 1000UL;
+static const uint32_t FAST_JOIN_MS = 2500;    // then fall back to a full scan
+static const uint64_t REARM_US = 60000000ULL; // recheck a pin that is stuck low
+
+// Kept through deep sleep, so the next wake can skip the WiFi scan and DHCP.
+struct Saved {
+  bool valid;
+  uint8_t bssid[6];
+  int32_t channel;
+  uint32_t ip, gateway, mask;
+  int64_t leaseAt;
+  uint32_t bulb;
+};
+RTC_DATA_ATTR static Saved saved;
 
 static IPAddress bulbIp(BULB_IP);
 static kasa::Light light;
@@ -29,11 +48,14 @@ static KnobReader knob(HALF_STEP);
 static portMUX_TYPE knobMux = portMUX_INITIALIZER_UNLOCKED;
 static int pendingClicks = 0;
 static int pendingPresses = 0;
+static volatile uint32_t lastInput = 0;
+static esp_timer_handle_t knobTimer;
 
 static void sampleKnob(void*) {
   int click = knob.sampleEncoder(digitalRead(PIN_ENC_A), digitalRead(PIN_ENC_B));
   bool press = knob.sampleButton(digitalRead(PIN_SW));
   if (!click && !press) return;
+  lastInput = millis();
   portENTER_CRITICAL(&knobMux);
   pendingClicks += REVERSE_KNOB ? -click : click;
   pendingPresses += press;
@@ -111,6 +133,7 @@ static bool findBulb() {
       r.resize(n > 0 ? n : 0);
       if (kasa::isBulb(kasa::unscramble(r), BULB_MAC)) {
         bulbIp = udp.remoteIP();
+        saved.bulb = (uint32_t)bulbIp;
         found = true;
       }
     }
@@ -131,31 +154,119 @@ static bool talk(const std::string& json) {
   if (ok) Serial.printf("Bulb %s, %d%%\n", light.on ? "on" : "off", light.brightness);
   else {
     Serial.println("Bulb not answering");
-    takeClicks();    // don't replay stale input when it comes back
+    saved.valid = false;   // the saved address may be the problem
+    takeClicks();          // don't replay stale input when it comes back
     takePresses();
   }
   return ok;
 }
 
+// ---------- WiFi
+
+static bool fastJoin = false;   // joining with saved details
+static bool usedDhcp = true;
+static uint32_t joinStart = 0;
+
+static void joinWifi(bool fast) {
+  fastJoin = fast;
+  usedDhcp = true;
+  joinStart = millis();
+  if (fast) {
+    int64_t age = (int64_t)time(nullptr) - saved.leaseAt;
+    if (age >= 0 && age < LEASE_REUSE_HOURS * 3600LL) {
+      WiFi.config(IPAddress(saved.ip), IPAddress(saved.gateway), IPAddress(saved.mask));
+      usedDhcp = false;
+    }
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD, saved.channel, saved.bssid);
+  } else {
+    WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  }
+}
+
+static void saveWifi() {
+  memcpy(saved.bssid, WiFi.BSSID(), 6);
+  saved.channel = WiFi.channel();
+  saved.ip = (uint32_t)WiFi.localIP();
+  saved.gateway = (uint32_t)WiFi.gatewayIP();
+  saved.mask = (uint32_t)WiFi.subnetMask();
+  if (usedDhcp) saved.leaseAt = time(nullptr);
+  saved.valid = true;
+}
+
+// ---------- Sleep
+
+// True when plugged into a computer. A plain charger doesn't count.
+static bool usbHost() {
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  return Serial.isPlugged();
+#else
+  return false;
+#endif
+}
+
+static void goToSleep() {
+  Serial.println("Sleeping");
+  if (knobTimer) esp_timer_stop(knobTimer);
+  WiFi.mode(WIFI_OFF);
+
+  // Wake when any of these goes low. Leave out a pin that is low already (knob
+  // between clicks, or button held), or the chip would wake again at once.
+  uint64_t wakePins = 0;
+  int armed = 0;
+  for (int pin : {PIN_ENC_A, PIN_ENC_B, PIN_SW}) {
+    if (digitalRead(pin)) { wakePins |= 1ULL << pin; armed++; }
+  }
+  if (armed < 3) esp_sleep_enable_timer_wakeup(REARM_US);
+  if (wakePins) {
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(6, 0, 0)
+    esp_sleep_enable_gpio_wakeup_on_hp_periph_powerdown(wakePins, ESP_GPIO_WAKEUP_GPIO_LOW);
+#else
+    esp_deep_sleep_enable_gpio_wakeup(wakePins, ESP_GPIO_WAKEUP_GPIO_LOW);
+#endif
+  }
+  esp_deep_sleep_start();
+}
+
 // ---------- Main
 
 void setup() {
+  uint64_t wokeBy = esp_sleep_get_gpio_wakeup_status();
+  bool fromSleep = esp_reset_reason() == ESP_RST_DEEPSLEEP;
+
   Serial.begin(115200);
+#if ARDUINO_USB_MODE && ARDUINO_USB_CDC_ON_BOOT
+  Serial.setTxTimeoutMs(0);   // never wait for a serial monitor
+#endif
   pinMode(PIN_ENC_A, INPUT_PULLUP);
   pinMode(PIN_ENC_B, INPUT_PULLUP);
   pinMode(PIN_SW, INPUT_PULLUP);
+  delay(1);
+
+  // Timer wake: only here to arm a pin that was low last time.
+  if (fromSleep && !wokeBy) goToSleep();
+
+  // The press or click that woke us happened before we were running.
+  // Count it now, using which pin went low first to tell the direction.
+  bool byA = wokeBy >> PIN_ENC_A & 1, byB = wokeBy >> PIN_ENC_B & 1;
+  bool byPress = wokeBy >> PIN_SW & 1;
+  int click = byPress || byA == byB ? 0 : byA ? 1 : -1;
+  pendingPresses = byPress;
+  pendingClicks = REVERSE_KNOB ? -click : click;
+  knob.begin(digitalRead(PIN_ENC_A), digitalRead(PIN_ENC_B), digitalRead(PIN_SW), click != 0);
+  lastInput = millis();
 
   esp_timer_create_args_t args = {};
   args.callback = sampleKnob;
   args.name = "knob";
-  esp_timer_handle_t timer;
-  ESP_ERROR_CHECK(esp_timer_create(&args, &timer));
-  ESP_ERROR_CHECK(esp_timer_start_periodic(timer, 1000));
+  ESP_ERROR_CHECK(esp_timer_create(&args, &knobTimer));
+  ESP_ERROR_CHECK(esp_timer_start_periodic(knobTimer, 1000));
 
+  if (saved.bulb) bulbIp = IPAddress(saved.bulb);
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  WiFi.setSleep(false);   // USB powered: trade power for quick response
+  joinWifi(saved.valid);
+  WiFi.setSleep(false);   // quick replies matter more in a 10 second session
 #if LOW_TX_POWER
   WiFi.setTxPower(WIFI_POWER_8_5dBm);
 #endif
@@ -163,23 +274,49 @@ void setup() {
 
 void loop() {
   static bool wasUp = false;
+  static bool justUp = false;
+  bool idle = millis() - lastInput >= AWAKE_MS;
+  if (idle && !usbHost()) goToSleep();
+
   bool up = WiFi.status() == WL_CONNECTED;
   if (up != wasUp) {
     wasUp = up;
-    if (up) Serial.printf("WiFi up: %s\n", WiFi.localIP().toString().c_str());
-    else Serial.println("WiFi down");
-    if (up) talk(kasa::kGetLight);
+    if (up) {
+      Serial.printf("WiFi up: %s after %u ms\n", WiFi.localIP().toString().c_str(),
+                    (unsigned)(millis() - joinStart));
+      saveWifi();
+      fastJoin = false;
+      justUp = true;
+      lightKnown = false;
+      lastPoll = millis() - POLL_LOST_MS;   // ask for the bulb's state soon
+    } else {
+      Serial.println("WiFi down");
+    }
   }
   if (!up) {
-    takeClicks();
-    takePresses();
-    delay(20);
+    if (fastJoin && millis() - joinStart > FAST_JOIN_MS) {
+      Serial.println("Quick join failed, scanning");
+      saved.valid = false;
+      WiFi.disconnect();
+      WiFi.config(IPAddress(), IPAddress(), IPAddress());   // back to DHCP
+      joinWifi(false);
+    }
+    if (idle) {   // too old to act on
+      takeClicks();
+      takePresses();
+    }
+    delay(5);
     return;
   }
 
-  // Two quick presses cancel out, so only an odd count needs a command.
+  // Two quick presses cancel out, so only an odd count needs a command. While
+  // WiFi was joining there was no response to see, so extra presses were just
+  // impatience: count them as one.
   // Ask the bulb first: the app may have switched it since our last poll.
-  if (takePresses() % 2 && talk(kasa::kGetLight)) {
+  int presses = takePresses();
+  bool toggle = justUp ? presses > 0 : presses % 2;
+  justUp = false;
+  if (toggle && talk(kasa::kGetLight)) {
     talk(light.on ? kasa::turnOff() : kasa::turnOn());
   }
 

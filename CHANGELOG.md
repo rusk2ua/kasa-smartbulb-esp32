@@ -2,6 +2,17 @@
 
 Versions are dates: `YYYY.MM.DD`.
 
+## 2026.12.15.1
+
+Battery version for the Seeed XIAO ESP32C3. Not yet run on hardware.
+
+- Deep-sleeps 10 seconds after the last input. Any press or turn wakes it, and that input counts.
+- Reconnects faster on wake by reusing the access point, channel and IP address.
+- Stays awake while plugged into a computer.
+- Input made while WiFi is joining is now kept instead of dropped.
+- Wiring guide rewritten for the XIAO, LiPo cell and ElectroCookie mini, with external pull-ups for reliable wake.
+- Tests now cover sleep, wake and WiFi rejoin.
+
 ## 2026.12.15
 
 First version. Not yet run on hardware.
