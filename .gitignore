@@ -1,0 +1,17 @@
+# WiFi password and bulb details
+secrets.h
+
+.DS_Store
+.vscode/
+__pycache__/
+*.pyc
+.venv/
+venv/
+kasa-test/
+
+# Build output
+build/
+.pio/
+*.bin
+*.elf
+*.map
