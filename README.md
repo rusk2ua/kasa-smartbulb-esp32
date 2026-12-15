@@ -87,14 +87,14 @@ If the log says "Bulb not answering", check that the wall switch is on. The ESP3
 **Tested**
 
 - The full sketch logic, run on a Linux PC against a fake bulb: presses, dimming, bouncy contacts, sleep and wake, a changed IP address or access point, and bulb and WiFi outages.
-- On a real XIAO ESP32C3 over USB, with Arduino core 3.3.12: builds, flashes, joins WiFi and reads the state of a real Kasa bulb. The first WiFi join took 3.8 seconds.
+- On a real XIAO ESP32C3 over USB, with Arduino core 3.3.12: builds, flashes, joins WiFi, and reads and switches a real Kasa bulb. The first WiFi join took 3.8 seconds.
+- On a plain USB charger: after being left to sleep, a touch from D3 to GND switched the bulb in under a second (timed by hand).
 - The sketch also compiles without errors with Arduino core 4.0.0, but has not been run with it.
 
 **Not tested yet**
 
-- Switching and dimming a real bulb. The target is an LB110(US), hardware 1.0, firmware 1.8.11.
-- The encoder itself.
-- Sleep and wake on real hardware: wake-up time, sleep current and battery life.
+- The encoder itself, and dimming a real bulb with it.
+- Running from a LiPo cell, sleep current and battery life.
 - The breadboard layout, which has been checked on paper but not built.
 
 To run the tests (needs Python 3 and g++):
