@@ -4,7 +4,7 @@ A one-knob WiFi remote for a TP-Link Kasa LB110 smart bulb, built on a battery-p
 
 It talks straight to the bulb on your LAN. There is no cloud service, TP-Link login or extra Arduino library involved.
 
-**Current version:** 2026.12.15.1 ([changelog](CHANGELOG.md))
+**Current version:** 2026.12.21 ([changelog](CHANGELOG.md))
 
 ## Controls
 
@@ -95,7 +95,7 @@ If the log says "Bulb not answering", check that the wall switch is on. The ESP3
 
 - The encoder itself, and dimming a real bulb with it.
 - Running from a LiPo cell, sleep current and battery life.
-- The breadboard layout, which has been checked on paper but not built.
+- The breadboard layout, which is checked by script against the schematic but not yet built.
 
 To run the tests (needs Python 3 and g++):
 
@@ -108,7 +108,8 @@ They use loopback addresses only, so they never touch a real bulb.
 ## Layout
 
 - `firmware/kasa_knob/`: the Arduino sketch
-- `docs/`: wiring guide
+- `docs/`: wiring guide, schematic and board layout
+- `tools/`: `draw_docs.py`, which draws and checks the schematic and board layout
 - `tests/`: PC test suite
 
 ## Security note
